@@ -4,13 +4,18 @@ from google import genai
 from google.genai.errors import APIError
 from pydantic import BaseModel
 from pypdf import PdfReader
-import time, glob, json, random
+import fitz  # PyMuPDF for auto-cropping PDF diagrams
+import time, glob, json, random, os, re, base64
 from datetime import datetime
 
 class Question(BaseModel):
     year: int = 0
+    source_type: str = "Past UTME"
     question_text: str
     page_reference: str
+    pdf_page: int = 0
+    diagram_box: list[int] = []
+    diagram_b64: str = ""
     option_a: str
     option_b: str
     option_c: str
@@ -107,130 +112,262 @@ st.markdown("""
         font-weight: 700;
         margin-left: 6px;
     }
+    .ai-tag {
+        background-color: #fef3c7;
+        color: #92400e !important;
+        padding: 2px 8px;
+        border-radius: 6px;
+        font-size: 11px;
+        font-weight: 700;
+        margin-left: 6px;
+    }
 </style>
 """, unsafe_allow_html=True)
+
+# --- ACCESS PIN GATE ---
+if "authenticated" not in st.session_state:
+    st.session_state.authenticated = False
+
+if not st.session_state.authenticated:
+    st.markdown("### 🔒 UTME Physics CBT — Restricted Access")
+    st.caption("Enter the tutor access PIN to open the practice portal.")
+    pin_input = st.text_input("Access PIN", type="password", placeholder="Enter passcode")
+    if st.button("Unlock Portal", type="primary", use_container_width=True):
+        expected_pin = st.secrets.get("APP_PASSCODE", "2027UTME")
+        if pin_input == expected_pin:
+            st.session_state.authenticated = True
+            st.rerun()
+        else:
+            st.error("Incorrect PIN. Please check with your tutor.")
+    st.stop()
 
 api_key = st.secrets["GEMINI_API_KEY"]
 client = genai.Client(api_key=api_key)
 
-def get_full_physics_pdf():
-    if "uploaded_pdf_name" in st.session_state:
-        try:
-            existing = client.files.get(name=st.session_state.uploaded_pdf_name)
-            if existing.state.name == "ACTIVE":
-                return existing, st.session_state.get("uploaded_pdf_pages", 300)
-        except Exception:
-            pass
+HISTORY_FILE = "physics_exam_history.json"
+RECOVERY_FILE = "physics_active_sessions.json"
 
+def load_json_file(path, default_val):
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return default_val
+    return default_val
+
+def save_json_file(path, data):
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+    except Exception:
+        pass
+
+def save_active_progress():
+    if "quiz" not in st.session_state or st.session_state.get("submitted", False):
+        return
+    student = st.session_state.get("student", "").strip()
+    if not student:
+        return
+    elapsed = int(time.time() - st.session_state.start_time)
+    remaining = max(10, st.session_state.duration - elapsed)
+    sessions = load_json_file(RECOVERY_FILE, {})
+    sessions[student.lower()] = {
+        "student": student,
+        "topics": st.session_state.get("chosen_topics", "Physics"),
+        "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "remaining_secs": remaining,
+        "current_q": st.session_state.get("current_q", 0),
+        "answers": {str(k): v for k, v in st.session_state.get("answers", {}).items()},
+        "questions": [q.model_dump() for q in st.session_state.quiz.questions],
+    }
+    save_json_file(RECOVERY_FILE, sessions)
+
+def clear_active_progress(student_name):
+    sessions = load_json_file(RECOVERY_FILE, {})
+    key = student_name.strip().lower()
+    if key in sessions:
+        del sessions[key]
+        save_json_file(RECOVERY_FILE, sessions)
+
+def get_full_physics_pdf():
     pdf_files = glob.glob("*.pdf")
     if not pdf_files:
         st.error("No PDF file found in the GitHub repository!")
         st.stop()
+    local_path = pdf_files[0]
 
-    reader = PdfReader(pdf_files[0])
+    if "uploaded_pdf_name" in st.session_state:
+        try:
+            existing = client.files.get(name=st.session_state.uploaded_pdf_name)
+            if existing.state.name == "ACTIVE":
+                return existing, st.session_state.get("uploaded_pdf_pages", 300), local_path
+        except Exception:
+            pass
+
+    reader = PdfReader(local_path)
     total_pages = len(reader.pages)
 
-    uploaded = client.files.upload(file=pdf_files[0], config={"mime_type": "application/pdf"})
+    uploaded = client.files.upload(file=local_path, config={"mime_type": "application/pdf"})
     while uploaded.state.name == "PROCESSING":
         time.sleep(1)
         uploaded = client.files.get(name=uploaded.name)
 
     st.session_state.uploaded_pdf_name = uploaded.name
     st.session_state.uploaded_pdf_pages = total_pages
-    return uploaded, total_pages
+    return uploaded, total_pages, local_path
 
-def generate_quiz_with_fallback(pdf_doc, selected_str, num_q, total_pages):
+def crop_pdf_diagram(local_pdf_path: str, pdf_page: int, box: list[int]) -> str:
+    if not local_pdf_path or pdf_page < 1 or not box or len(box) != 4:
+        return ""
+    try:
+        doc = fitz.open(local_pdf_path)
+        if pdf_page > len(doc):
+            return ""
+        page = doc[pdf_page - 1]
+        rect = page.rect
+        ymin, xmin, ymax, xmax = [max(0, min(1000, int(v))) for v in box]
+        if ymax <= ymin or xmax <= xmin:
+            return ""
+        pad = 8
+        clip = fitz.Rect(
+            max(0, (xmin / 1000.0) * rect.width - pad),
+            max(0, (ymin / 1000.0) * rect.height - pad),
+            min(rect.width, (xmax / 1000.0) * rect.width + pad),
+            min(rect.height, (ymax / 1000.0) * rect.height + pad),
+        )
+        pix = page.get_pixmap(clip=clip, dpi=160)
+        return base64.b64encode(pix.tobytes("png")).decode("utf-8")
+    except Exception:
+        return ""
+
+def _clean_text_key(text: str) -> str:
+    return re.sub(r"[^a-z0-9\s]", "", text.lower()).strip()
+
+def _is_duplicate(new_q: Question, existing_qs: list[Question]) -> bool:
+    new_key = _clean_text_key(new_q.question_text)
+    new_words = set(new_key.split())
+    for old_q in existing_qs:
+        old_key = _clean_text_key(old_q.question_text)
+        if new_key[:85] == old_key[:85]:
+            return True
+        old_words = set(old_key.split())
+        if new_words and old_words:
+            overlap = len(new_words & old_words) / max(len(new_words), len(old_words))
+            if overlap >= 0.80:
+                return True
+    return False
+
+def _call_gemini_safe(contents, models_to_try):
+    last_error = None
+    for model_name in models_to_try:
+        try:
+            return client.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config={
+                    "response_mime_type": "application/json",
+                    "response_schema": Quiz,
+                },
+            )
+        except APIError as e:
+            last_error = e
+            if e.code in (400, 404, 429, 500, 502, 503, 504):
+                time.sleep(1)
+                continue
+            raise e
+        except Exception as e:
+            last_error = e
+            time.sleep(1)
+            continue
+    raise RuntimeError(f"AI models temporarily busy ({last_error}). Please try again.")
+
+def generate_quiz_with_fallback(pdf_doc, local_pdf_path, selected_str, num_q, total_pages):
     models_to_try = [
-        "gemini-3.5-flash-lite",
-        "gemini-3.6-flash",
+        "gemini-2.5-flash",
         "gemini-3.1-flash-lite",
+        "gemini-2.5-flash-lite",
     ]
     all_questions = []
-    seen_texts = set()
-    batch_size = 25
+    batch_size = 40
     status_box = st.empty()
 
-    while len(all_questions) < num_q:
-        needed = min(batch_size, num_q - len(all_questions))
-        status_box.info(f"Extracting newest Physics questions first... ({len(all_questions)} / {num_q} ready)")
+    for round_idx in range(4):
+        if len(all_questions) >= num_q:
+            break
+        needed = min(batch_size, (num_q - len(all_questions)) + 6)
+        status_box.info(f"Scanning Physics PDF (Batch {round_idx + 1})... ({len(all_questions)} / {num_q} ready)")
 
         already_extracted = ""
         if all_questions:
-            snippets = [f"[{q.year}] {q.question_text[:55]}" for q in all_questions[-45:]]
-            already_extracted = (
-                "Do NOT repeat any of these already-extracted questions: "
-                + " | ".join(snippets)
-                + ". "
-            )
+            snippets = [q.question_text[:50] for q in all_questions[-55:]]
+            already_extracted = "Do NOT repeat any of these questions: " + " | ".join(snippets) + ". "
 
-        prompt = (
-            f"Scan the entire {total_pages}-page past UTME Physics PDF and extract up to {needed} NEW, distinct past questions on: {selected_str}. "
-            f"{already_extracted}"
-            "STRICT JAMB UTME SYLLABUS FILTER: "
-            "Only include questions that strictly test current JAMB UTME Physics syllabus objectives for the selected topic(s). "
-            "Exclude outdated or off-syllabus questions (such as coefficient of restitution or advanced calculus derivations). "
-            "STRICT REVERSE-CHRONOLOGICAL PRIORITY: "
-            "1) First, extract all available matching questions from the MOST RECENT years (2026, 2025, 2024, 2023, 2022, 2021, 2020) in descending year order. "
-            "2) ONLY if those recent years do not have enough unique questions to reach the requested count, extract from 2019 down to 2010 in descending order. "
-            "3) ONLY if 2010–2026 still fall short of the requested count, extract from pre-2010 years (2009 and older) in descending order. "
-            "Record the exact 4-digit exam year (e.g., 2024, 2018, 2005) in the 'year' field (use 0 only if no year is printed). "
-            "If no more unique questions on this topic exist in the PDF, return an empty list. "
-            "Clean up all mathematical equations, powers of 10 (e.g., 3.0 × 10^8 m/s), Greek symbols (Ω, λ, θ, μ), and SI units. "
-            "Provide option_a, option_b, option_c, option_d WITHOUT prefix letters (do not write 'A.' inside the option text). "
-            "Set correct_letter strictly to 'A', 'B', 'C', or 'D'. "
-            "In explanation, show the step-by-step formula, substitution, and calculation for the correct answer, and briefly note why other options are wrong. "
-            "Note original textbook page in page_reference if a circuit, ray diagram, or graph is needed."
+        year_focus = (
+            "Prioritize newest years first (2026 down to 2015), then fill from 2014 down to 1995. "
+            if round_idx == 0
+            else "Search all remaining pages and older years (2014 down to 1985) for any missed questions on this topic. "
         )
 
-        response = None
-        last_error = None
-        for model_name in models_to_try:
-            for _ in range(2):
-                try:
-                    response = client.models.generate_content(
-                        model=model_name,
-                        contents=[pdf_doc, prompt],
-                        config={
-                            "response_mime_type": "application/json",
-                            "response_schema": Quiz,
-                        },
-                    )
-                    break
-                except APIError as e:
-                    last_error = e
-                    if e.code in (429, 500, 502, 503, 504):
-                        time.sleep(2)
-                        continue
-                    raise e
-                except Exception as e:
-                    last_error = e
-                    err_str = str(e).lower()
-                    if any(k in err_str for k in ("503", "429", "unavailable", "overloaded", "resource_exhausted")):
-                        time.sleep(2)
-                        continue
-                    raise e
-            if response is not None:
-                break
+        prompt = (
+            f"Scan the entire {total_pages}-page past UTME Physics PDF and extract up to {needed} distinct past questions on: {selected_str}. "
+            f"{year_focus}"
+            f"{already_extracted}"
+            "STRICT JAMB UTME 2027 SYLLABUS SCOPE: Only include questions matching current JAMB UTME Physics syllabus objectives (exclude outdated topics like coefficient of restitution). "
+            "Record the 4-digit exam year in 'year' (0 if unstated) and set source_type to 'Past UTME'. "
+            "DIAGRAMS & GRAPHS: If a question refers to a circuit, ray diagram, graph, or drawing on that PDF page, record the 1-based PDF page number in 'pdf_page' and its tight bounding box [ymin, xmin, ymax, xmax] (0-1000 scale) in 'diagram_box'; otherwise set pdf_page=0 and diagram_box=[]. "
+            "Clean up mathematical equations, powers of 10 (e.g., 3.0 × 10^8 m/s), Greek symbols (Ω, λ, θ, μ), and SI units. "
+            "Provide option_a, option_b, option_c, option_d WITHOUT prefix letters ('A.', 'B.', etc.). "
+            "Verify the PDF answer key carefully and set correct_letter strictly to UPPERCASE 'A', 'B', 'C', or 'D'. "
+            "Give a crisp, accurate 2-sentence explanation showing the formula and calculation for the correct answer. "
+            "Note original textbook page in page_reference."
+        )
 
-        if response is None:
-            status_box.empty()
-            raise RuntimeError(f"All AI models are temporarily busy ({last_error}). Please tap Prepare Exam again.")
-
+        response = _call_gemini_safe([pdf_doc, prompt], models_to_try)
         batch_quiz = Quiz.model_validate_json(response.text)
         added_this_round = 0
         for q in batch_quiz.questions:
-            norm = " ".join(q.question_text.lower().split())[:100]
-            if norm not in seen_texts:
-                seen_texts.add(norm)
+            q.correct_letter = q.correct_letter.strip().upper()[:1]
+            q.source_type = "Past UTME"
+            if q.correct_letter not in ("A", "B", "C", "D"):
+                continue
+            if not _is_duplicate(q, all_questions):
+                if q.pdf_page > 0 and len(q.diagram_box) == 4:
+                    q.diagram_b64 = crop_pdf_diagram(local_pdf_path, q.pdf_page, q.diagram_box)
                 all_questions.append(q)
                 added_this_round += 1
 
         if added_this_round == 0:
             break
 
+    shortfall = num_q - len(all_questions)
+    if shortfall > 0:
+        status_box.info(
+            f"Found {len(all_questions)} past UTME questions in PDF. Generating {shortfall} UTME-style practice question(s) to complete {num_q}..."
+        )
+        existing_snippets = " | ".join([q.question_text[:50] for q in all_questions[-40:]])
+        fill_prompt = (
+            f"Create {shortfall} original, self-contained JAMB UTME Physics multiple-choice questions strictly aligned with the 2027 JAMB syllabus on: {selected_str}. "
+            f"Do NOT duplicate any of these existing questions: {existing_snippets}. "
+            "Do not depend on external diagrams. Match authentic JAMB UTME difficulty, SI units, and four-option structure. "
+            "Set year to 2027, source_type to 'UTME-Style Practice', pdf_page to 0, diagram_box to [], and page_reference to ''. "
+            "Provide option_a, option_b, option_c, option_d WITHOUT prefix letters. "
+            "Set correct_letter strictly to UPPERCASE 'A', 'B', 'C', or 'D', and provide a crisp 2-sentence formula/calculation explanation."
+        )
+        fill_resp = _call_gemini_safe([fill_prompt], models_to_try)
+        fill_quiz = Quiz.model_validate_json(fill_resp.text)
+        for q in fill_quiz.questions:
+            q.correct_letter = q.correct_letter.strip().upper()[:1]
+            q.source_type = "UTME-Style Practice"
+            q.year = 2027
+            if q.correct_letter in ("A", "B", "C", "D") and not _is_duplicate(q, all_questions):
+                all_questions.append(q)
+
     status_box.empty()
-    all_questions.sort(key=lambda item: item.year, reverse=True)
-    return Quiz(questions=all_questions[:num_q])
+    past_qs = sorted([q for q in all_questions if q.source_type == "Past UTME"], key=lambda x: x.year, reverse=True)
+    style_qs = [q for q in all_questions if q.source_type != "Past UTME"]
+    final_qs = (past_qs + style_qs)[:num_q]
+    return Quiz(questions=final_qs)
 
 def render_calculator():
     calc_html = """
@@ -239,22 +376,23 @@ def render_calculator():
       <div style="display:grid; grid-template-columns:repeat(4, 1fr); gap:5px;">
         <button onclick="clr()" style="padding:8px; background:#fee2e2; color:#b91c1c; border:none; border-radius:4px; font-weight:bold; cursor:pointer;">C</button>
         <button onclick="bksp()" style="padding:8px; background:#f1f5f9; color:#0f172a; border:none; border-radius:4px; font-weight:bold; cursor:pointer;">DEL</button>
+        <button onclick="ins('√')" style="padding:8px; background:#dbeafe; color:#1e40af; border:none; border-radius:4px; font-weight:bold; cursor:pointer;">√</button>
         <button onclick="ins('/')" style="padding:8px; background:#e2e8f0; color:#0f172a; border:none; border-radius:4px; font-weight:bold; cursor:pointer;">÷</button>
-        <button onclick="ins('*')" style="padding:8px; background:#e2e8f0; color:#0f172a; border:none; border-radius:4px; font-weight:bold; cursor:pointer;">×</button>
         <button onclick="ins('7')" style="padding:8px; background:#f8fafc; color:#0f172a; border:1px solid #e2e8f0; border-radius:4px; cursor:pointer;">7</button>
         <button onclick="ins('8')" style="padding:8px; background:#f8fafc; color:#0f172a; border:1px solid #e2e8f0; border-radius:4px; cursor:pointer;">8</button>
         <button onclick="ins('9')" style="padding:8px; background:#f8fafc; color:#0f172a; border:1px solid #e2e8f0; border-radius:4px; cursor:pointer;">9</button>
-        <button onclick="ins('-')" style="padding:8px; background:#e2e8f0; color:#0f172a; border:none; border-radius:4px; font-weight:bold; cursor:pointer;">-</button>
+        <button onclick="ins('*')" style="padding:8px; background:#e2e8f0; color:#0f172a; border:none; border-radius:4px; font-weight:bold; cursor:pointer;">×</button>
         <button onclick="ins('4')" style="padding:8px; background:#f8fafc; color:#0f172a; border:1px solid #e2e8f0; border-radius:4px; cursor:pointer;">4</button>
         <button onclick="ins('5')" style="padding:8px; background:#f8fafc; color:#0f172a; border:1px solid #e2e8f0; border-radius:4px; cursor:pointer;">5</button>
         <button onclick="ins('6')" style="padding:8px; background:#f8fafc; color:#0f172a; border:1px solid #e2e8f0; border-radius:4px; cursor:pointer;">6</button>
-        <button onclick="ins('+')" style="padding:8px; background:#e2e8f0; color:#0f172a; border:none; border-radius:4px; font-weight:bold; cursor:pointer;">+</button>
+        <button onclick="ins('-')" style="padding:8px; background:#e2e8f0; color:#0f172a; border:none; border-radius:4px; font-weight:bold; cursor:pointer;">-</button>
         <button onclick="ins('1')" style="padding:8px; background:#f8fafc; color:#0f172a; border:1px solid #e2e8f0; border-radius:4px; cursor:pointer;">1</button>
         <button onclick="ins('2')" style="padding:8px; background:#f8fafc; color:#0f172a; border:1px solid #e2e8f0; border-radius:4px; cursor:pointer;">2</button>
         <button onclick="ins('3')" style="padding:8px; background:#f8fafc; color:#0f172a; border:1px solid #e2e8f0; border-radius:4px; cursor:pointer;">3</button>
-        <button onclick="eq()" style="grid-row:span 2; padding:8px; background:#28a745; color:white; border:none; border-radius:4px; font-weight:bold; cursor:pointer;">=</button>
+        <button onclick="ins('+')" style="padding:8px; background:#e2e8f0; color:#0f172a; border:none; border-radius:4px; font-weight:bold; cursor:pointer;">+</button>
         <button onclick="ins('0')" style="grid-column:span 2; padding:8px; background:#f8fafc; color:#0f172a; border:1px solid #e2e8f0; border-radius:4px; cursor:pointer;">0</button>
         <button onclick="ins('.')" style="padding:8px; background:#f8fafc; color:#0f172a; border:1px solid #e2e8f0; border-radius:4px; cursor:pointer;">.</button>
+        <button onclick="eq()" style="padding:8px; background:#28a745; color:white; border:none; border-radius:4px; font-weight:bold; cursor:pointer;">=</button>
       </div>
     </div>
     <script>
@@ -263,8 +401,12 @@ def render_calculator():
       function clr() { d.value = ''; }
       function bksp() { d.value = d.value.slice(0, -1); }
       function eq() {
-        try { d.value = Number(Function('"use strict";return (' + d.value + ')')().toFixed(6)); }
-        catch(e) { d.value = 'Error'; }
+        try {
+          let expr = d.value.replace(/(\\d)√/g, '$1*√').replace(/√(\\d+(?:\\.\\d+)?)/g, 'Math.sqrt($1)');
+          const res = Number(Function('"use strict";return (' + expr + ')')());
+          if (isNaN(res) || !isFinite(res)) { d.value = 'Error'; return; }
+          d.value = Number(res.toFixed(6));
+        } catch(e) { d.value = 'Error'; }
       }
     </script>
     """
@@ -372,7 +514,37 @@ if "quiz" not in st.session_state:
     st.markdown("### UTME Physics Practice Setup")
     student_name = st.text_input("Candidate Name", placeholder="Enter your full name")
 
-    tab_new, tab_saved = st.tabs(["Generate New Exam", "Retake Saved Exam (.json)"])
+    # Auto-Resume check if this student disconnected earlier
+    if student_name.strip():
+        saved_sessions = load_json_file(RECOVERY_FILE, {})
+        rec = saved_sessions.get(student_name.strip().lower())
+        if rec:
+            st.warning(
+                f"Unfinished exam found for **{rec['student']}** ({rec['topics']}) "
+                f"— saved at {rec['saved_at']} with {len(rec['answers'])}/{len(rec['questions'])} answered."
+            )
+            rc1, rc2 = st.columns(2)
+            with rc1:
+                if st.button("Resume Unfinished Exam", type="primary", use_container_width=True):
+                    st.session_state.quiz = Quiz.model_validate({"questions": rec["questions"]})
+                    st.session_state.start_time = time.time()
+                    st.session_state.duration = int(rec["remaining_secs"])
+                    st.session_state.submitted = False
+                    st.session_state.student = rec["student"]
+                    st.session_state.chosen_topics = rec["topics"]
+                    st.session_state.current_q = int(rec.get("current_q", 0))
+                    st.session_state.answers = {int(k): v for k, v in rec.get("answers", {}).items()}
+                    st.rerun()
+            with rc2:
+                if st.button("Discard Saved Progress", use_container_width=True):
+                    clear_active_progress(student_name)
+                    st.rerun()
+
+    tab_new, tab_saved, tab_history = st.tabs([
+        "Generate New Exam",
+        "Retake Saved Exam (.json)",
+        "Exam History"
+    ])
 
     with tab_new:
         topics = st.multiselect(
@@ -431,75 +603,39 @@ if "quiz" not in st.session_state:
                 st.warning("Please enter your name and select at least one topic.")
             else:
                 selected_str = ", ".join(topics)
-                with st.spinner("Scanning full Physics PDF (prioritizing recent years)..."):
+                with st.spinner("Scanning Physics PDF and cropping diagrams..."):
                     try:
-                        pdf_doc, total_pages = get_full_physics_pdf()
+                        pdf_doc, total_pages, local_path = get_full_physics_pdf()
                         quiz_obj = generate_quiz_with_fallback(
-                            pdf_doc, selected_str, num_q, total_pages
+                            pdf_doc, local_path, selected_str, num_q, total_pages
                         )
                         actual_count = len(quiz_obj.questions)
                         if actual_count == 0:
-                            st.error("No syllabus-matched questions found for that topic in the PDF. Try another topic.")
-                        elif actual_count < num_q:
-                            st.session_state.pending_quiz = quiz_obj
-                            st.session_state.pending_student = student_name
-                            st.session_state.pending_topics = selected_str
-                            st.session_state.pending_requested = num_q
-                            st.session_state.pending_mins = max(1, round(manual_mins * (actual_count / num_q)))
-                            st.rerun()
+                            st.error("No questions matched that topic. Please try another topic.")
                         else:
                             st.session_state.quiz = quiz_obj
                             st.session_state.start_time = time.time()
                             st.session_state.duration = int(manual_mins * 60)
                             st.session_state.submitted = False
-                            st.session_state.student = student_name
+                            st.session_state.student = student_name.strip()
                             st.session_state.chosen_topics = selected_str
                             st.session_state.current_q = 0
                             st.session_state.answers = {}
+                            save_active_progress()
                             st.rerun()
                     except APIError as e:
                         st.error(f"Google API Error ({e.code}): {e.message}")
                     except Exception as e:
                         st.error(f"Could not prepare exam: {e}")
-
-        if "pending_quiz" in st.session_state:
-            actual_q = len(st.session_state.pending_quiz.questions)
-            req_q = st.session_state.pending_requested
-            st.info(
-                f"Found all **{actual_q}** available past questions on this topic "
-                f"(fewer than the {req_q} requested). Adjust your time below before starting:"
-            )
-            adjusted_mins = st.number_input(
-                "Adjusted Time (Minutes)",
-                min_value=1,
-                max_value=180,
-                value=st.session_state.pending_mins,
-                key="adj_timer_input",
-            )
-            col_go, col_cancel = st.columns(2)
-            with col_go:
-                if st.button("Start Exam Now", type="primary", use_container_width=True):
-                    st.session_state.quiz = st.session_state.pending_quiz
-                    st.session_state.start_time = time.time()
-                    st.session_state.duration = int(adjusted_mins * 60)
-                    st.session_state.submitted = False
-                    st.session_state.student = st.session_state.pending_student
-                    st.session_state.chosen_topics = st.session_state.pending_topics
-                    st.session_state.current_q = 0
-                    st.session_state.answers = {}
-                    del st.session_state.pending_quiz
-                    st.rerun()
-            with col_cancel:
-                if st.button("Cancel", use_container_width=True):
-                    del st.session_state.pending_quiz
-                    st.rerun()
-
     with tab_saved:
         uploaded_pack = st.file_uploader("Upload a saved Exam Pack (.json)", type=["json"])
         if uploaded_pack is not None:
             try:
                 raw_data = json.load(uploaded_pack)
                 saved_topics = raw_data.get("topics", "Saved Exam Pack")
+                for item in raw_data.get("questions", []):
+                    if "correct_letter" in item:
+                        item["correct_letter"] = str(item["correct_letter"]).strip().upper()[:1]
                 loaded_quiz = Quiz.model_validate({"questions": raw_data["questions"]})
                 q_count = len(loaded_quiz.questions)
                 st.success(f"Loaded **{q_count} questions** — *{saved_topics}*")
@@ -527,14 +663,117 @@ if "quiz" not in st.session_state:
                         st.session_state.start_time = time.time()
                         st.session_state.duration = int(saved_mins * 60)
                         st.session_state.submitted = False
-                        st.session_state.student = student_name
+                        st.session_state.student = student_name.strip()
                         st.session_state.chosen_topics = saved_topics
                         st.session_state.current_q = 0
                         st.session_state.answers = {}
+                        save_active_progress()
                         st.rerun()
             except Exception as e:
                 st.error(f"Invalid exam file: {e}")
 
+    with tab_history:
+        history_records = load_json_file(HISTORY_FILE, [])
+        if not history_records:
+            st.info("No completed exams recorded yet. Finished exams appear here automatically.")
+        else:
+            all_names = sorted(list({r.get("student", "Unknown") for r in history_records}))
+            selected_student = st.selectbox("Filter by Student", ["All Students"] + all_names)
+            filtered = (
+                history_records
+                if selected_student == "All Students"
+                else [r for r in history_records if r.get("student") == selected_student]
+            )
+
+            if "admin_unlocked" not in st.session_state:
+                st.session_state.admin_unlocked = False
+
+            with st.expander("🔐 Admin Controls (Delete History)"):
+                if not st.session_state.admin_unlocked:
+                    admin_pin = st.text_input("Enter Admin PIN to enable Delete", type="password", key="admin_pin_box")
+                    if st.button("Unlock Admin Delete", key="unlock_admin_btn"):
+                        if admin_pin == st.secrets.get("ADMIN_PASSCODE", "ADMIN2027"):
+                            st.session_state.admin_unlocked = True
+                            st.rerun()
+                        else:
+                            st.error("Invalid Admin PIN.")
+                else:
+                    st.success("Admin Delete Mode Active")
+                    if st.button("Lock Admin Mode", key="lock_admin_btn"):
+                        st.session_state.admin_unlocked = False
+                        st.rerun()
+
+            st.caption(f"Showing {len(filtered)} completed exam(s) — newest first")
+            for idx_rev, rec in enumerate(reversed(filtered)):
+                orig_index = history_records.index(rec)
+                st.markdown(
+                    f"""
+                    <div style="background:#ffffff; border:1px solid #cbd5e1; border-left:4px solid #28a745; border-radius:8px; padding:10px 14px; margin-bottom:4px;">
+                        <div style="display:flex; justify-content:space-between; align-items:center;">
+                            <b style="font-size:15px; color:#0f172a;">{rec.get('student', 'Student')}</b>
+                            <span style="font-size:12px; color:#64748b;">{rec.get('date', '')}</span>
+                        </div>
+                        <div style="font-size:13px; color:#334155; margin:4px 0;">{rec.get('topics', '')}</div>
+                        <div style="font-size:13px; font-weight:700; color:#166534;">
+                            Score: {rec.get('score')}/{rec.get('total_q')} ({rec.get('pct')}%) &nbsp;|&nbsp; UTME: {rec.get('utme_score')}/100
+                        </div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+                has_qs = bool(rec.get("questions"))
+                if st.session_state.admin_unlocked:
+                    hc1, hc2, hc3 = st.columns([2, 2, 1])
+                else:
+                    hc1, hc2 = st.columns([1, 1])
+                    hc3 = None
+
+                with hc1:
+                    if has_qs:
+                        pack_str = json.dumps({
+                            "subject": rec.get("subject", "Physics"),
+                            "topics": rec.get("topics", "Physics"),
+                            "date": rec.get("date", "")[:10],
+                            "questions": rec["questions"],
+                        }, indent=2)
+                        st.download_button(
+                            label="Download (.json)",
+                            data=pack_str,
+                            file_name=f"UTME_Physics_{rec.get('student', 'Exam')}_{idx_rev + 1}.json",
+                            mime="application/json",
+                            key=f"dl_hist_{orig_index}",
+                            use_container_width=True,
+                        )
+                with hc2:
+                    if has_qs and st.button("Retake Now", key=f"retake_hist_{orig_index}", use_container_width=True):
+                        if not student_name.strip():
+                            st.warning("Enter your Candidate Name above first.")
+                        else:
+                            st.session_state.quiz = Quiz.model_validate({"questions": rec["questions"]})
+                            st.session_state.start_time = time.time()
+                            st.session_state.duration = int(max(1, round(len(rec["questions"]) * 0.85)) * 60)
+                            st.session_state.submitted = False
+                            st.session_state.student = student_name.strip()
+                            st.session_state.chosen_topics = rec.get("topics", "Physics")
+                            st.session_state.current_q = 0
+                            st.session_state.answers = {}
+                            save_active_progress()
+                            st.rerun()
+                if hc3 is not None:
+                    with hc3:
+                        if st.button("Delete", key=f"del_hist_{orig_index}", use_container_width=True):
+                            history_records.pop(orig_index)
+                            save_json_file(HISTORY_FILE, history_records)
+                            st.rerun()
+                st.write("")
+
+            st.download_button(
+                label="Download Full History Backup (.json)",
+                data=json.dumps(history_records, indent=2),
+                file_name=f"UTME_Physics_History_{datetime.now().strftime('%Y-%m-%d')}.json",
+                mime="application/json",
+                use_container_width=True,
+            )
 elif not st.session_state.submitted:
     questions = st.session_state.quiz.questions
     total_q = len(questions)
@@ -566,10 +805,20 @@ elif not st.session_state.submitted:
     if show_calc:
         render_calculator()
 
-    year_badge = f"<span class='year-tag'>UTME {q.year}</span>" if q.year > 0 else ""
-    st.markdown(f"**Question {idx + 1} of {total_q}** {year_badge}", unsafe_allow_html=True)
+    if q.source_type == "UTME-Style Practice":
+        source_badge = "<span class='ai-tag'>UTME-Style Practice</span>"
+    elif q.year > 0:
+        source_badge = f"<span class='year-tag'>UTME {q.year}</span>"
+    else:
+        source_badge = ""
+
+    st.markdown(f"**Question {idx + 1} of {total_q}** {source_badge}", unsafe_allow_html=True)
     st.markdown(f"<div class='q-text'>{q.question_text}</div>", unsafe_allow_html=True)
-    if q.page_reference:
+
+    # Render auto-cropped diagram if extracted from the PDF
+    if q.diagram_b64:
+        st.image(base64.b64decode(q.diagram_b64), caption=q.page_reference or "Exam Diagram", use_container_width=True)
+    elif q.page_reference:
         st.caption(f"Diagram Reference: {q.page_reference}")
 
     opts_map = {
@@ -591,6 +840,7 @@ elif not st.session_state.submitted:
         new_letter = chosen_display[0]
         if st.session_state.answers.get(idx) != new_letter:
             st.session_state.answers[idx] = new_letter
+            save_active_progress()
             st.rerun()
 
     st.caption("NAVIGATION BUTTONS")
@@ -598,10 +848,12 @@ elif not st.session_state.submitted:
     with nav1:
         if st.button("|< Previous", disabled=(idx == 0), use_container_width=True):
             st.session_state.current_q -= 1
+            save_active_progress()
             st.rerun()
     with nav2:
         if st.button("Next >|", disabled=(idx == total_q - 1), use_container_width=True):
             st.session_state.current_q += 1
+            save_active_progress()
             st.rerun()
 
     st.write("")
@@ -614,14 +866,35 @@ elif not st.session_state.submitted:
                 label = f"{q_num + 1}"
                 if grid_cols[offset].button(label, key=f"grid_{q_num}", use_container_width=True):
                     st.session_state.current_q = q_num
+                    save_active_progress()
                     st.rerun()
-
 else:
     questions = st.session_state.quiz.questions
     total_q = len(questions)
-    score = sum(1 for i, q in enumerate(questions) if st.session_state.answers.get(i) == q.correct_letter)
+    score = sum(
+        1 for i, q in enumerate(questions)
+        if str(st.session_state.answers.get(i, "")).strip().upper() == str(q.correct_letter).strip().upper()
+    )
     pct = round((score / total_q) * 100, 1)
     utme_score = round(pct)
+    topics_label = st.session_state.get("chosen_topics", "Physics")
+
+    if not st.session_state.get("history_logged", False):
+        history_records = load_json_file(HISTORY_FILE, [])
+        history_records.append({
+            "student": st.session_state.student,
+            "subject": "Physics",
+            "topics": topics_label,
+            "date": datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "score": score,
+            "total_q": total_q,
+            "pct": pct,
+            "utme_score": utme_score,
+            "questions": [q.model_dump() for q in questions],
+        })
+        save_json_file(HISTORY_FILE, history_records)
+        clear_active_progress(st.session_state.student)
+        st.session_state.history_logged = True
 
     st.subheader(f"Result Slip — {st.session_state.student}")
     st.markdown(f"""
@@ -642,7 +915,6 @@ else:
     """, unsafe_allow_html=True)
 
     date_tag = datetime.now().strftime("%Y-%m-%d")
-    topics_label = st.session_state.get("chosen_topics", "Physics")
 
     full_pack_json = json.dumps({
         "subject": "Physics",
@@ -653,7 +925,7 @@ else:
 
     missed_qs = [
         q.model_dump() for i, q in enumerate(questions)
-        if st.session_state.answers.get(i) != q.correct_letter
+        if str(st.session_state.answers.get(i, "")).strip().upper() != str(q.correct_letter).strip().upper()
     ]
 
     b1, b2 = st.columns(2)
@@ -683,16 +955,24 @@ else:
 
     if st.button("Start New Exam", type="primary", use_container_width=True):
         del st.session_state.quiz
+        st.session_state.history_logged = False
         st.rerun()
 
     st.divider()
     for i, q in enumerate(questions):
-        user_choice = st.session_state.answers.get(i)
-        correct = q.correct_letter
+        user_choice = str(st.session_state.answers.get(i, "")).strip().upper()
+        correct = str(q.correct_letter).strip().upper()
         opts = {"A": q.option_a, "B": q.option_b, "C": q.option_c, "D": q.option_d}
-        year_label = f" (UTME {q.year})" if q.year > 0 else ""
+        tag_label = (
+            " (UTME-Style Practice)"
+            if q.source_type == "UTME-Style Practice"
+            else (f" (UTME {q.year})" if q.year > 0 else "")
+        )
 
-        st.markdown(f"**Question {i + 1}{year_label}:** {q.question_text}")
+        st.markdown(f"**Question {i + 1}{tag_label}:** {q.question_text}")
+        if q.diagram_b64:
+            st.image(base64.b64decode(q.diagram_b64), caption=q.page_reference or "Exam Diagram", use_container_width=True)
+
         for letter, text in opts.items():
             if letter == correct and letter == user_choice:
                 st.markdown(f"<div style='background:#dcfce7; border-left:4px solid #16a34a; padding:8px 12px; border-radius:5px; margin-bottom:5px; color:#14532d;'><b>✅ {letter}) {text}</b> — (Your Choice — Correct)</div>", unsafe_allow_html=True)
