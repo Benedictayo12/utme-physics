@@ -285,7 +285,8 @@ def _call_gemini_safe(contents, models_to_try):
 def generate_quiz_with_fallback(pdf_doc, local_pdf_path, selected_str, num_q, total_pages):
     models_to_try = [
         "gemini-3.5-flash-lite",
-        "gemini-2.5-flash",
+        "gemini-3.6-flash",
+        "gemini-3.8-flash",
     ]
     all_questions = []
     batch_size = 40
