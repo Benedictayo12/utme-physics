@@ -1,6 +1,7 @@
 import streamlit as st
 import streamlit.components.v1 as components
 from google import genai
+from google.genai import types
 from google.genai.errors import APIError
 from pydantic import BaseModel
 from pypdf import PdfReader
@@ -146,7 +147,6 @@ client = genai.Client(api_key=api_key)
 
 HISTORY_FILE = "physics_exam_history.json"
 RECOVERY_FILE = "physics_active_sessions.json"
-
 def load_json_file(path, default_val):
     if os.path.exists(path):
         try:
@@ -190,6 +190,7 @@ def clear_active_progress(student_name):
         del sessions[key]
         save_json_file(RECOVERY_FILE, sessions)
 
+@st.cache_resource(ttl=86400, show_spinner=False)
 def get_full_physics_pdf():
     pdf_files = glob.glob("*.pdf")
     if not pdf_files:
@@ -197,50 +198,88 @@ def get_full_physics_pdf():
         st.stop()
     local_path = pdf_files[0]
 
-    if "uploaded_pdf_name" in st.session_state:
-        try:
-            existing = client.files.get(name=st.session_state.uploaded_pdf_name)
-            if existing.state.name == "ACTIVE":
-                return existing, st.session_state.get("uploaded_pdf_pages", 300), local_path
-        except Exception:
-            pass
+    doc = fitz.open(local_path)
+    total_pages = len(doc)
+    pages_text = []
+    for i, page in enumerate(doc):
+        txt = page.get_text("text").strip()
+        if txt:
+            pages_text.append((i + 1, txt))
 
-    reader = PdfReader(local_path)
-    total_pages = len(reader.pages)
+    return pages_text, total_pages, local_path
 
-    uploaded = client.files.upload(file=local_path, config={"mime_type": "application/pdf"})
-    while uploaded.state.name == "PROCESSING":
-        time.sleep(1)
-        uploaded = client.files.get(name=uploaded.name)
+def _select_relevant_pages(pages_text: list[tuple[int, str]], selected_str: str, max_chars: int = 95000) -> str:
+    stop_words = {"and", "the", "of", "in", "for", "with", "on", "to", "a", "an", "its", "at", "through"}
+    keywords = [
+        w for w in re.findall(r"[a-z]{3,}", selected_str.lower())
+        if w not in stop_words
+    ]
+    scored = []
+    for page_num, txt in pages_text:
+        low = txt.lower()
+        score = sum(low.count(kw) for kw in keywords)
+        scored.append((score, page_num, txt))
 
-    st.session_state.uploaded_pdf_name = uploaded.name
-    st.session_state.uploaded_pdf_pages = total_pages
-    return uploaded, total_pages, local_path
+    scored.sort(key=lambda x: (x[0] > 0, x[0]), reverse=True)
 
-def crop_pdf_diagram(local_pdf_path: str, pdf_page: int, box: list[int]) -> str:
-    if not local_pdf_path or pdf_page < 1 or not box or len(box) != 4:
+    chunks = []
+    total_len = 0
+    for score, page_num, txt in scored:
+        block = f"\n--- [PDF PAGE {page_num}] ---\n{txt}"
+        if total_len + len(block) > max_chars:
+            break
+        chunks.append(block)
+        total_len += len(block)
+    return "".join(chunks)
+
+def extract_page_diagram_fast(local_pdf_path: str, pdf_page: int, question_text: str) -> str:
+    if not local_pdf_path or pdf_page < 1:
         return ""
     try:
         doc = fitz.open(local_pdf_path)
         if pdf_page > len(doc):
             return ""
         page = doc[pdf_page - 1]
-        rect = page.rect
-        ymin, xmin, ymax, xmax = [max(0, min(1000, int(v))) for v in box]
-        if ymax <= ymin or xmax <= xmin:
-            return ""
-        pad = 8
-        clip = fitz.Rect(
-            max(0, (xmin / 1000.0) * rect.width - pad),
-            max(0, (ymin / 1000.0) * rect.height - pad),
-            min(rect.width, (xmax / 1000.0) * rect.width + pad),
-            min(rect.height, (ymax / 1000.0) * rect.height + pad),
-        )
-        pix = page.get_pixmap(clip=clip, dpi=160)
-        return base64.b64encode(pix.tobytes("png")).decode("utf-8")
+        candidates = []
+        for img_info in page.get_images(full=True):
+            xref = img_info[0]
+            rects = page.get_image_rects(xref)
+            for r in rects:
+                if r.width >= 60 and r.height >= 60:
+                    candidates.append((r.y0, r))
+        if candidates:
+            q_snippet = question_text[:35].strip()
+            text_hits = page.search_for(q_snippet) if q_snippet else []
+            if text_hits:
+                q_y = text_hits[0].y0
+                best_rect = min(candidates, key=lambda item: abs(item[0] - q_y))[1]
+            else:
+                best_rect = candidates[0][1]
+            pad = 8
+            clip = fitz.Rect(
+                max(0, best_rect.x0 - pad),
+                max(0, best_rect.y0 - pad),
+                min(page.rect.width, best_rect.x1 + pad),
+                min(page.rect.height, best_rect.y1 + pad),
+            )
+            pix = page.get_pixmap(clip=clip, dpi=150)
+            return base64.b64encode(pix.tobytes("png")).decode("utf-8")
+
+        q_snippet = question_text[:35].strip()
+        text_hits = page.search_for(q_snippet) if q_snippet else []
+        if text_hits:
+            hit = text_hits[0]
+            clip = fitz.Rect(
+                0,
+                max(0, hit.y0 - 160),
+                page.rect.width,
+                min(page.rect.height, hit.y1 + 60),
+            )
+            pix = page.get_pixmap(clip=clip, dpi=140)
+            return base64.b64encode(pix.tobytes("png")).decode("utf-8")
+        return ""
     except Exception:
         return ""
-
 def _clean_text_key(text: str) -> str:
     return re.sub(r"[^a-z0-9\s]", "", text.lower()).strip()
 
@@ -265,10 +304,10 @@ def _call_gemini_safe(contents, models_to_try):
             return client.models.generate_content(
                 model=model_name,
                 contents=contents,
-                config={
-                    "response_mime_type": "application/json",
-                    "response_schema": Quiz,
-                },
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=Quiz,
+                ),
             )
         except APIError as e:
             last_error = e
@@ -282,77 +321,53 @@ def _call_gemini_safe(contents, models_to_try):
             continue
     raise RuntimeError(f"AI models temporarily busy ({last_error}). Please try again.")
 
-def generate_quiz_with_fallback(pdf_doc, local_pdf_path, selected_str, num_q, total_pages):
-    models_to_try = [
-        "gemini-3.5-flash-lite",
-        "gemini-3.6-flash",
-        "gemini-3.8-flash",
-    ]
+@st.cache_data(ttl=3600, show_spinner=False)
+def _fetch_cached_physics_questions(_pages_text, local_pdf_path: str, selected_str: str, num_q: int, total_pages: int) -> list[dict]:
+    models_to_try = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
+    relevant_text = _select_relevant_pages(_pages_text, selected_str)
+    request_count = min(num_q + 6, 106)
+
+    prompt = (
+        f"You are given extracted pages from a {total_pages}-page past UTME Physics PDF. "
+        f"Extract {request_count} distinct past questions on: {selected_str}. "
+        "Prioritize newest years first (2026 down to 2015), then fill from 2014 down to 1985. "
+        f"If fewer than {request_count} authentic past questions exist in the provided text on this topic, generate original self-contained JAMB 2027 syllabus-aligned UTME-style questions to reach {request_count} total questions (set year=2027, source_type='UTME-Style Practice', pdf_page=0, diagram_box=[], page_reference=''). "
+        "STRICT JAMB UTME 2027 SYLLABUS SCOPE: Only include questions matching current JAMB UTME Physics syllabus objectives (exclude outdated topics like coefficient of restitution). "
+        "For PDF questions, record the 4-digit exam year in 'year' (0 if unstated) and set source_type to 'Past UTME'. "
+        "DIAGRAM RULE: ONLY if the question text explicitly refers to a circuit, ray diagram, graph, or drawing (e.g., 'Use the diagram...', 'In the circuit above...', 'From the graph...'), set 'pdf_page' to the [PDF PAGE X] integer and 'page_reference' to 'Page X'. For ALL normal text-only questions, you MUST set pdf_page=0 and page_reference=''. Always set diagram_box=[]. "
+        "Clean up mathematical equations, powers of 10 (e.g., 3.0 × 10^8 m/s), Greek symbols (Ω, λ, θ, μ), and SI units. "
+        "Provide option_a, option_b, option_c, option_d WITHOUT prefix letters ('A.', 'B.', etc.). "
+        "Set correct_letter strictly to UPPERCASE 'A', 'B', 'C', or 'D', and give a crisp 1-sentence formula/calculation explanation.\n\n"
+        f"PDF CONTENT:\n{relevant_text}"
+    )
+
+    response = _call_gemini_safe([prompt], models_to_try)
+    batch_quiz = Quiz.model_validate_json(response.text)
+
     all_questions = []
-    batch_size = 40
-    status_box = st.empty()
-
-    for round_idx in range(4):
-        if len(all_questions) >= num_q:
-            break
-        needed = min(batch_size, (num_q - len(all_questions)) + 6)
-        status_box.info(f"Scanning Physics PDF (Batch {round_idx + 1})... ({len(all_questions)} / {num_q} ready)")
-
-        already_extracted = ""
-        if all_questions:
-            snippets = [q.question_text[:50] for q in all_questions[-55:]]
-            already_extracted = "Do NOT repeat any of these questions: " + " | ".join(snippets) + ". "
-
-        year_focus = (
-            "Prioritize newest years first (2026 down to 2015), then fill from 2014 down to 1995. "
-            if round_idx == 0
-            else "Search all remaining pages and older years (2014 down to 1985) for any missed questions on this topic. "
-        )
-
-        prompt = (
-            f"Scan the entire {total_pages}-page past UTME Physics PDF and extract up to {needed} distinct past questions on: {selected_str}. "
-            f"{year_focus}"
-            f"{already_extracted}"
-            "STRICT JAMB UTME 2027 SYLLABUS SCOPE: Only include questions matching current JAMB UTME Physics syllabus objectives (exclude outdated topics like coefficient of restitution). "
-            "Record the 4-digit exam year in 'year' (0 if unstated) and set source_type to 'Past UTME'. "
-            "DIAGRAMS & GRAPHS: If a question refers to a circuit, ray diagram, graph, or drawing on that PDF page, record the 1-based PDF page number in 'pdf_page' and its tight bounding box [ymin, xmin, ymax, xmax] (0-1000 scale) in 'diagram_box'; otherwise set pdf_page=0 and diagram_box=[]. "
-            "Clean up mathematical equations, powers of 10 (e.g., 3.0 × 10^8 m/s), Greek symbols (Ω, λ, θ, μ), and SI units. "
-            "Provide option_a, option_b, option_c, option_d WITHOUT prefix letters ('A.', 'B.', etc.). "
-            "Verify the PDF answer key carefully and set correct_letter strictly to UPPERCASE 'A', 'B', 'C', or 'D'. "
-            "Give a crisp, accurate 2-sentence explanation showing the formula and calculation for the correct answer. "
-            "Note original textbook page in page_reference."
-        )
-
-        response = _call_gemini_safe([pdf_doc, prompt], models_to_try)
-        batch_quiz = Quiz.model_validate_json(response.text)
-        added_this_round = 0
-        for q in batch_quiz.questions:
-            q.correct_letter = q.correct_letter.strip().upper()[:1]
+    diagram_triggers = ("diagram", "figure", "circuit", "graph", "ray", "above", "below", "shown", "illustration")
+    for q in batch_quiz.questions:
+        q.correct_letter = q.correct_letter.strip().upper()[:1]
+        if q.source_type != "UTME-Style Practice":
             q.source_type = "Past UTME"
-            if q.correct_letter not in ("A", "B", "C", "D"):
-                continue
-            if not _is_duplicate(q, all_questions):
-                if q.pdf_page > 0 and len(q.diagram_box) == 4:
-                    q.diagram_b64 = crop_pdf_diagram(local_pdf_path, q.pdf_page, q.diagram_box)
-                all_questions.append(q)
-                added_this_round += 1
-
-        if added_this_round == 0:
-            break
+        else:
+            q.year = 2027
+        if q.correct_letter in ("A", "B", "C", "D") and not _is_duplicate(q, all_questions):
+            needs_visual = any(w in q.question_text.lower() for w in diagram_triggers)
+            if q.source_type == "Past UTME" and q.pdf_page > 0 and needs_visual:
+                q.diagram_b64 = extract_page_diagram_fast(local_pdf_path, q.pdf_page, q.question_text)
+            else:
+                q.pdf_page = 0
+                q.page_reference = ""
+            all_questions.append(q)
 
     shortfall = num_q - len(all_questions)
     if shortfall > 0:
-        status_box.info(
-            f"Found {len(all_questions)} past UTME questions in PDF. Generating {shortfall} UTME-style practice question(s) to complete {num_q}..."
-        )
-        existing_snippets = " | ".join([q.question_text[:50] for q in all_questions[-40:]])
+        snippets = " | ".join([q.question_text[:45] for q in all_questions[-35:]])
         fill_prompt = (
-            f"Create {shortfall} original, self-contained JAMB UTME Physics multiple-choice questions strictly aligned with the 2027 JAMB syllabus on: {selected_str}. "
-            f"Do NOT duplicate any of these existing questions: {existing_snippets}. "
-            "Do not depend on external diagrams. Match authentic JAMB UTME difficulty, SI units, and four-option structure. "
-            "Set year to 2027, source_type to 'UTME-Style Practice', pdf_page to 0, diagram_box to [], and page_reference to ''. "
-            "Provide option_a, option_b, option_c, option_d WITHOUT prefix letters. "
-            "Set correct_letter strictly to UPPERCASE 'A', 'B', 'C', or 'D', and provide a crisp 2-sentence formula/calculation explanation."
+            f"Create {shortfall + 2} original, self-contained JAMB UTME 2027 syllabus Physics MCQs on: {selected_str}. "
+            f"Do NOT repeat: {snippets}. Set year=2027, source_type='UTME-Style Practice', pdf_page=0, diagram_box=[], page_reference=''. "
+            "No prefix letters on options. Set correct_letter to 'A', 'B', 'C', or 'D' and give a crisp 1-sentence formula/calculation explanation."
         )
         fill_resp = _call_gemini_safe([fill_prompt], models_to_try)
         fill_quiz = Quiz.model_validate_json(fill_resp.text)
@@ -360,15 +375,20 @@ def generate_quiz_with_fallback(pdf_doc, local_pdf_path, selected_str, num_q, to
             q.correct_letter = q.correct_letter.strip().upper()[:1]
             q.source_type = "UTME-Style Practice"
             q.year = 2027
+            q.pdf_page = 0
+            q.page_reference = ""
             if q.correct_letter in ("A", "B", "C", "D") and not _is_duplicate(q, all_questions):
                 all_questions.append(q)
 
-    status_box.empty()
     past_qs = sorted([q for q in all_questions if q.source_type == "Past UTME"], key=lambda x: x.year, reverse=True)
     style_qs = [q for q in all_questions if q.source_type != "Past UTME"]
     final_qs = (past_qs + style_qs)[:num_q]
-    return Quiz(questions=final_qs)
+    return [q.model_dump() for q in final_qs]
 
+def generate_quiz_with_fallback(pages_text, local_pdf_path, selected_str, num_q, total_pages):
+    raw_list = _fetch_cached_physics_questions(pages_text, local_pdf_path, selected_str, num_q, total_pages)
+    qs = [Question.model_validate(item) for item in raw_list]
+    return Quiz(questions=qs)
 def render_calculator():
     calc_html = """
     <div style="background:#ffffff; border:1px solid #cbd5e1; border-radius:8px; padding:10px; font-family:sans-serif;">
@@ -509,7 +529,6 @@ def show_timer():
         if remaining == 0:
             st.session_state.submitted = True
             st.rerun()
-
 if "quiz" not in st.session_state:
     st.markdown("### UTME Physics Practice Setup")
     student_name = st.text_input("Candidate Name", placeholder="Enter your full name")
@@ -603,11 +622,11 @@ if "quiz" not in st.session_state:
                 st.warning("Please enter your name and select at least one topic.")
             else:
                 selected_str = ", ".join(topics)
-                with st.spinner("Scanning Physics PDF and cropping diagrams..."):
+                with st.spinner(f"Preparing {num_q} Physics questions..."):
                     try:
-                        pdf_doc, total_pages, local_path = get_full_physics_pdf()
+                        pages_text, total_pages, local_path = get_full_physics_pdf()
                         quiz_obj = generate_quiz_with_fallback(
-                            pdf_doc, local_path, selected_str, num_q, total_pages
+                            pages_text, local_path, selected_str, num_q, total_pages
                         )
                         actual_count = len(quiz_obj.questions)
                         if actual_count == 0:
@@ -741,11 +760,11 @@ if "quiz" not in st.session_state:
                             data=pack_str,
                             file_name=f"UTME_Physics_{rec.get('student', 'Exam')}_{idx_rev + 1}.json",
                             mime="application/json",
-                            key=f"dl_hist_{orig_index}",
+                            key=f"dl_hist_{idx_rev}",
                             use_container_width=True,
                         )
                 with hc2:
-                    if has_qs and st.button("Retake Now", key=f"retake_hist_{orig_index}", use_container_width=True):
+                    if has_qs and st.button("Retake Now", key=f"retake_hist_{idx_rev}", use_container_width=True):
                         if not student_name.strip():
                             st.warning("Enter your Candidate Name above first.")
                         else:
@@ -761,7 +780,7 @@ if "quiz" not in st.session_state:
                             st.rerun()
                 if hc3 is not None:
                     with hc3:
-                        if st.button("Delete", key=f"del_hist_{orig_index}", use_container_width=True):
+                        if st.button("Delete", key=f"del_hist_{idx_rev}", use_container_width=True):
                             history_records.pop(orig_index)
                             save_json_file(HISTORY_FILE, history_records)
                             st.rerun()
@@ -868,6 +887,7 @@ elif not st.session_state.submitted:
                     st.session_state.current_q = q_num
                     save_active_progress()
                     st.rerun()
+
 else:
     questions = st.session_state.quiz.questions
     total_q = len(questions)
