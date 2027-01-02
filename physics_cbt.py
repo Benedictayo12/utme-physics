@@ -144,7 +144,7 @@ if not st.session_state.authenticated:
     st.stop()
 
 api_key = st.secrets["GEMINI_API_KEY"]
-client = genai.Client(api_key=api_key, http_options={"timeout": 35})
+client = genai.Client(api_key=api_key, http_options={"timeout": 45})
 
 HISTORY_FILE = "physics_exam_history.json"
 RECOVERY_FILE = "physics_active_sessions.json"
@@ -368,11 +368,12 @@ def _call_gemini_safe(contents, models_to_try):
     raise RuntimeError(f"AI models temporarily busy ({last_error}). Please try again.")
 
 @st.cache_data(ttl=3600, show_spinner=False)
+@st.cache_data(ttl=3600, show_spinner=False)
 def _fetch_cached_physics_questions(_pages_text, local_pdf_path: str, selected_str: str, num_q: int, total_pages: int) -> list[dict]:
     models_to_try = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
 
     def _run_batch(batch_target: int, prefer_older: bool) -> list[Question]:
-        relevant_text = _select_relevant_pages(_pages_text, selected_str, max_chars=125000, prefer_older=prefer_older)
+        relevant_text = _select_relevant_pages(_pages_text, selected_str, max_chars=95000, prefer_older=prefer_older)
         era_instruction = (
             "Extract past UTME questions from years 2014 down to 2000 first, then any other available years in the text. "
             if prefer_older
@@ -394,10 +395,10 @@ def _fetch_cached_physics_questions(_pages_text, local_pdf_path: str, selected_s
         resp = _call_gemini_safe([prompt], models_to_try)
         return Quiz.model_validate_json(resp.text).questions
 
-    if num_q <= 45:
-        raw_batch = _run_batch(min(num_q + 6, 52), prefer_older=False)
+    if num_q <= 25:
+        raw_batch = _run_batch(min(num_q + 5, 30), prefer_older=False)
     else:
-        half_target = (num_q // 2) + 6
+        half_target = (num_q // 2) + 5
         with ThreadPoolExecutor(max_workers=2) as pool:
             f1 = pool.submit(_run_batch, half_target, False)
             f2 = pool.submit(_run_batch, half_target, True)
