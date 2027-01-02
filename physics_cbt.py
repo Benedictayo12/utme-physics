@@ -144,7 +144,7 @@ if not st.session_state.authenticated:
     st.stop()
 
 api_key = st.secrets["GEMINI_API_KEY"]
-client = genai.Client(api_key=api_key, http_options={"timeout": 45})
+client = genai.Client(api_key=api_key, http_options={"timeout": 60000})
 
 HISTORY_FILE = "physics_exam_history.json"
 RECOVERY_FILE = "physics_active_sessions.json"
@@ -347,13 +347,16 @@ def _call_gemini_safe(contents, models_to_try):
     last_error = None
     for model_name in models_to_try:
         try:
+            cfg_kwargs = {
+                "response_mime_type": "application/json",
+                "response_schema": Quiz,
+            }
+            if "lite" not in model_name:
+                cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
             return client.models.generate_content(
                 model=model_name,
                 contents=contents,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=Quiz,
-                ),
+                config=types.GenerateContentConfig(**cfg_kwargs),
             )
         except APIError as e:
             last_error = e
@@ -368,12 +371,11 @@ def _call_gemini_safe(contents, models_to_try):
     raise RuntimeError(f"AI models temporarily busy ({last_error}). Please try again.")
 
 @st.cache_data(ttl=3600, show_spinner=False)
-@st.cache_data(ttl=3600, show_spinner=False)
 def _fetch_cached_physics_questions(_pages_text, local_pdf_path: str, selected_str: str, num_q: int, total_pages: int) -> list[dict]:
     models_to_try = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
 
     def _run_batch(batch_target: int, prefer_older: bool) -> list[Question]:
-        relevant_text = _select_relevant_pages(_pages_text, selected_str, max_chars=95000, prefer_older=prefer_older)
+        relevant_text = _select_relevant_pages(_pages_text, selected_str, max_chars=45000, prefer_older=prefer_older)
         era_instruction = (
             "Extract past UTME questions from years 2014 down to 2000 first, then any other available years in the text. "
             if prefer_older
@@ -387,9 +389,9 @@ def _fetch_cached_physics_questions(_pages_text, local_pdf_path: str, selected_s
             "STRICT JAMB UTME 2027 SYLLABUS SCOPE: Only include questions matching current JAMB UTME Physics syllabus objectives (exclude outdated topics like coefficient of restitution). "
             "For PDF questions, record the 4-digit exam year in 'year' (0 if unstated) and set source_type to 'Past UTME'. "
             "DIAGRAM RULE: ONLY if the question text explicitly refers to a circuit, ray diagram, graph, or drawing (e.g., 'Use the diagram...', 'In the circuit above...', 'From the graph...'), set 'pdf_page' to the [PDF PAGE X] integer and 'page_reference' to 'Page X'. For ALL normal text-only questions, you MUST set pdf_page=0 and page_reference=''. Always set diagram_box=[]. "
-            "Clean up mathematical equations, powers of 10 (e.g., 3.0 × 10^8 m/s), Greek symbols (Ω, λ, θ, μ), and SI units. "
+            "Clean up mathematical equations, powers of 10, Greek symbols, and SI units. "
             "Provide option_a, option_b, option_c, option_d WITHOUT prefix letters ('A.', 'B.', etc.). "
-            "Set correct_letter strictly to UPPERCASE 'A', 'B', 'C', or 'D', and give a crisp 1-sentence formula/calculation explanation.\n\n"
+            "Set correct_letter strictly to UPPERCASE 'A', 'B', 'C', or 'D', and give a short 1-sentence solution.\n\n"
             f"PDF CONTENT:\n{relevant_text}"
         )
         resp = _call_gemini_safe([prompt], models_to_try)
@@ -424,7 +426,7 @@ def _fetch_cached_physics_questions(_pages_text, local_pdf_path: str, selected_s
         fill_prompt = (
             f"Create {shortfall + 2} original, self-contained JAMB UTME 2027 syllabus Physics MCQs on: {selected_str}. "
             f"Do NOT repeat: {snippets}. Set year=2027, source_type='UTME-Style Practice', pdf_page=0, diagram_box=[], page_reference=''. "
-            "No prefix letters on options. Set correct_letter to 'A', 'B', 'C', or 'D' and give a crisp 1-sentence formula/calculation explanation."
+            "No prefix letters on options. Set correct_letter to 'A', 'B', 'C', or 'D' and give a short 1-sentence solution."
         )
         fill_resp = _call_gemini_safe([fill_prompt], models_to_try)
         for q in Quiz.model_validate_json(fill_resp.text).questions:
