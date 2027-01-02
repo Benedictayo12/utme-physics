@@ -144,7 +144,7 @@ if not st.session_state.authenticated:
     st.stop()
 
 api_key = st.secrets["GEMINI_API_KEY"]
-client = genai.Client(api_key=api_key)
+client = genai.Client(api_key=api_key, http_options={"timeout": 35})
 
 HISTORY_FILE = "physics_exam_history.json"
 RECOVERY_FILE = "physics_active_sessions.json"
@@ -369,7 +369,7 @@ def _call_gemini_safe(contents, models_to_try):
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def _fetch_cached_physics_questions(_pages_text, local_pdf_path: str, selected_str: str, num_q: int, total_pages: int) -> list[dict]:
-    models_to_try = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
+    models_to_try = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
 
     def _run_batch(batch_target: int, prefer_older: bool) -> list[Question]:
         relevant_text = _select_relevant_pages(_pages_text, selected_str, max_chars=125000, prefer_older=prefer_older)
