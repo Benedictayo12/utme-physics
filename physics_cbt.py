@@ -249,7 +249,7 @@ def get_full_physics_pdf():
 
     return pages_text, total_pages, local_path
 
-def _select_relevant_pages(pages_text: list[tuple[int, str]], selected_str: str, max_chars: int = 125000, prefer_older: bool = False) -> str:
+def _select_relevant_pages(pages_text: list[tuple[int, str]], selected_str: str, max_chars: int = 75000, prefer_older: bool = False) -> str:
     stop_words = {"and", "the", "of", "in", "for", "with", "on", "to", "a", "an", "its", "at", "through"}
     base_words = [
         w for w in re.findall(r"[a-z]{3,}", selected_str.lower())
@@ -261,19 +261,19 @@ def _select_relevant_pages(pages_text: list[tuple[int, str]], selected_str: str,
             keywords.update(PHYSICS_SUBKEYWORDS[bw])
 
     recent_years = tuple(str(y) for y in range(2026, 2014, -1))
-    mid_years = tuple(str(y) for y in range(2014, 2004, -1))
+    older_years = tuple(str(y) for y in range(2014, 1977, -1))
 
     scored = []
     for page_num, txt in pages_text:
         low = txt.lower()
         kw_score = sum(low.count(kw) for kw in keywords)
         has_recent = any(y in txt for y in recent_years)
-        has_mid = any(y in txt for y in mid_years)
+        has_older = any(y in txt for y in older_years)
 
         if prefer_older:
-            year_boost = 600 if (has_mid and not has_recent) else (150 if has_recent else 0)
+            year_boost = 600 if (has_older and not has_recent) else (100 if has_recent else 0)
         else:
-            year_boost = 600 if has_recent else (150 if has_mid else 0)
+            year_boost = 600 if has_recent else (150 if has_older else 0)
 
         recency_order = page_num * 0.2 if not prefer_older else (len(pages_text) - page_num) * 0.2
         total_score = (kw_score * 8) + year_boost + recency_order
@@ -375,9 +375,9 @@ def _fetch_cached_physics_questions(_pages_text, local_pdf_path: str, selected_s
     models_to_try = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
 
     def _run_batch(batch_target: int, prefer_older: bool) -> list[Question]:
-        relevant_text = _select_relevant_pages(_pages_text, selected_str, max_chars=45000, prefer_older=prefer_older)
+        relevant_text = _select_relevant_pages(_pages_text, selected_str, max_chars=75000, prefer_older=prefer_older)
         era_instruction = (
-            "Extract past UTME questions from years 2014 down to 2000 first, then any other available years in the text. "
+            "Extract past UTME questions from ALL older years (2014 all the way down to 1978) available in the text below. "
             if prefer_older
             else "Extract past UTME questions strictly prioritizing newest years first (2026 down to 2015), then 2014 down to 2005. "
         )
